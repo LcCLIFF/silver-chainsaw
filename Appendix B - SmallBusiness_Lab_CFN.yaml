@@ -1,0 +1,1444 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  [CLIENT ORGANIZATION REDACTED] | [TEAM NAME REDACTED] | CYB 699A | Spring 2026.
+  Prospective proof-of-concept for a proposed AWS migration (4-employee
+  healthcare practice). No production ePHI used. Frameworks: NIST SP
+  800-144, NIST SP 800-66r2, HIPAA Security Rule, PCI-DSS v4.0, AWS
+  Well-Architected Framework. Deploys VPC, subnets, NACLs, S3 (SSE-KMS),
+  RDS PostgreSQL (encrypted), IAM roles, CloudTrail, CloudWatch alarms,
+  Secrets Manager, and GuardDuty. Free-tier lab (~$0-$5/month). Lab
+  deviations from production documented in Metadata and inline comments.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: [CLIENT ORGANIZATION REDACTED]Lab
+    Description: Prefix applied to all resource names.
+
+  Environment:
+    Type: String
+    Default: lab
+    AllowedValues: [lab, dev]
+    Description: Environment tag applied to all resources.
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    MaxLength: 41
+    AllowedPattern: "[a-zA-Z0-9!#$%^&*()_+=-]*"
+    Description: >
+      Master password for the RDS instance.
+      Min 12 chars. Store this in AWS Secrets Manager after deployment.
+    ConstraintDescription: Must be 12-41 chars, alphanumeric plus !#$%^&*()_+=-.
+
+  NotificationEmail:
+    Type: String
+    Description: >
+      Email address to receive CloudWatch alarm and GuardDuty notifications.
+      You must confirm the SNS subscription after stack creation.
+    AllowedPattern: "[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}"
+    ConstraintDescription: Must be a valid email address.
+
+  EnableGuardDuty:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Enable GuardDuty (30-day free trial). Set to false if already enabled
+      in this account to avoid conflicts.
+
+Conditions:
+  GuardDutyEnabled: !Equals [!Ref EnableGuardDuty, "true"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# METADATA — Console grouping for Parameter ordering
+# ─────────────────────────────────────────────────────────────────────────────
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Project Settings" }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: "Security & Notifications" }
+        Parameters: [DBPassword, NotificationEmail, EnableGuardDuty]
+    ParameterLabels:
+      ProjectName:        { default: "Project Name Prefix" }
+      Environment:        { default: "Environment (lab/dev)" }
+      DBPassword:         { default: "RDS Master Password" }
+      NotificationEmail:  { default: "Alert Notification Email" }
+      EnableGuardDuty:    { default: "Enable GuardDuty (30-day free trial)" }
+
+Resources:
+
+# =============================================================================
+# 1. SNS TOPIC — Security alerts and CloudWatch alarms
+# =============================================================================
+
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-security-alerts"
+      DisplayName: !Sub "${ProjectName} Security Alerts"
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: "HIPAA-SecurityAlerts"
+
+  SecurityAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SecurityAlertsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+# =============================================================================
+# 2. VPC & NETWORKING
+#    Represents: HIPAA §164.312(e)(1) Transmission Security
+#                PCI-DSS Req. 1 — Network Security Controls
+#                NIST SP 800-66r2 SC-7 Boundary Protection
+#                NIST SP 800-144 §4.1 — Network isolation for cloud workloads
+# =============================================================================
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-vpc"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS"
+
+  # VPC Flow Logs — HIPAA §164.312(b) Audit Controls
+  VPCFlowLogsGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vpc/flowlogs/${ProjectName}"
+      RetentionInDays: 365   # 1-year minimum for HIPAA
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-AuditControl"
+
+  VPCFlowLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-vpc-flowlogs-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: VPCFlowLogsPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !GetAtt VPCFlowLogsGroup.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  VPCFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref VPC
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref VPCFlowLogsGroup
+      DeliverLogsPermissionArn: !GetAtt VPCFlowLogsRole.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-NIST-AU2"
+
+  # Internet Gateway (lab only — production uses NAT Gateway for private subnets)
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── Public Subnet (AZ-a) — Web/Bastion tier ────────────────────────────────
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false   # No auto-public IPs - assign explicitly
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-a"
+        - Key: Tier
+          Value: "public"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ── Private Subnet (AZ-a) — Application/Data tier ─────────────────────────
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-a"
+        - Key: Tier
+          Value: "private-data"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-ePHI-Subnet"
+
+  # ── Private Subnet (AZ-b) — Required for RDS subnet group ─────────────────
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-b"
+        - Key: Tier
+          Value: "private-data"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-ePHI-Subnet"
+
+  # ── Route Tables ───────────────────────────────────────────────────────────
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-rt"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  # Private subnets have no route to internet (lab: no NAT Gateway)
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-rt"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+# =============================================================================
+# 3. NETWORK ACLs
+#    Represents: PCI-DSS Req. 1.2 — Restrict inbound/outbound traffic
+#                NIST SP 800-66r2 SC-7
+# =============================================================================
+
+  PrivateNACL:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-nacl"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "PCI-DSS-Req1"
+
+  # Inbound: Allow traffic from VPC CIDR only (blocks all external traffic)
+  PrivateNACLInboundVPC:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 10.0.0.0/16
+
+  # Inbound: Deny everything else
+  PrivateNACLInboundDenyAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 32766
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: 0.0.0.0/0
+
+  # Outbound: Allow responses back to VPC
+  PrivateNACLOutboundVPC:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 10.0.0.0/16
+
+  # Outbound: Deny everything else
+  PrivateNACLOutboundDenyAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PrivateNACL
+      RuleNumber: 32766
+      Protocol: -1
+      RuleAction: deny
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+
+  PrivateSubnetANACLAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      NetworkAclId: !Ref PrivateNACL
+
+  PrivateSubnetBNACLAssoc:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      NetworkAclId: !Ref PrivateNACL
+
+# =============================================================================
+# 4. SECURITY GROUPS
+#    Represents: HIPAA §164.312(e)(1) Transmission Security
+#                PCI-DSS Req. 1.2 — Least-privilege network access
+# =============================================================================
+
+  # RDS Security Group — allow inbound PostgreSQL from App tier only
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-rds-sg"
+      GroupDescription: RDS data tier - PostgreSQL 5432 inbound from app tier SG only
+      VpcId: !Ref VPC
+      # No ingress rules here — added separately to avoid circular reference
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 127.0.0.1/32   # Effectively deny all outbound from RDS
+          Description: "Deny all outbound from RDS"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-rds-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS-DataTier"
+
+  # App/Bastion Security Group — lab access layer
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-app-sg"
+      GroupDescription: Application tier - HTTPS 443 inbound and PostgreSQL 5432 outbound to RDS
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "HTTPS 443 inbound TLS enforced"
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          DestinationSecurityGroupId: !Ref RDSSecurityGroup
+          Description: "PostgreSQL 5432 to RDS SG only"
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "HTTPS 443 outbound for AWS API calls"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-app-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS-AppTier"
+
+  # Allow PostgreSQL from App SG into RDS SG (separate to avoid circular ref)
+  RDSIngressFromApp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RDSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref AppSecurityGroup
+      Description: "PostgreSQL 5432 from App SG only"
+
+# =============================================================================
+# 5. S3 BUCKETS — Encrypted, versioned, access-logged
+#    Represents: HIPAA §164.312(a)(2)(iv) Encryption
+#                HIPAA §164.312(b) Audit Controls
+#                PCI-DSS Req. 3.4, 3.5, 10.5
+#                NIST SP 800-66r2 SC-28
+#                NIST SP 800-144 §4.2 — Data governance in public cloud
+# =============================================================================
+
+  # S3 Access Logging Bucket (must exist before other buckets)
+  S3LoggingBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "[CLIENT ORGANIZATION REDACTED]lab-s3-access-logs-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: alias/aws/s3
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToGlacier
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+            ExpirationInDays: 2557    # 7 years (HIPAA minimum)
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Purpose
+          Value: "S3AccessLogging"
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS-Req10"
+
+  S3LoggingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref S3LoggingBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt S3LoggingBucket.Arn
+              - !Sub "${S3LoggingBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: AllowS3LogDelivery
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${S3LoggingBucket.Arn}/s3-access-logs/*"
+            Condition:
+              ArnLike:
+                "aws:SourceArn": !GetAtt PHIDocumentsBucket.Arn
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+
+  # PHI Documents Bucket — primary ePHI storage
+  PHIDocumentsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "[CLIENT ORGANIZATION REDACTED]lab-phi-documents-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: alias/aws/s3   # AWS-managed key (free tier)
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref S3LoggingBucket
+        LogFilePrefix: s3-access-logs/phi-documents/
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionOldVersions
+            Status: Enabled
+            NoncurrentVersionTransitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 2557
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: DataClass
+          Value: "PHI-Confidential"
+        - Key: Compliance
+          Value: "HIPAA-SC28-PCI-DSS-Req3"
+        - Key: Encrypt
+          Value: "SSE-KMS"
+
+  PHIDocumentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PHIDocumentsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt PHIDocumentsBucket.Arn
+              - !Sub "${PHIDocumentsBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: DenyUnencryptedUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${PHIDocumentsBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                "s3:x-amz-server-side-encryption": "aws:kms"
+
+  # CloudTrail Logs Bucket
+  CloudTrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "[CLIENT ORGANIZATION REDACTED]lab-cloudtrail-logs-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: alias/aws/s3
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveLogs
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+            ExpirationInDays: 2557    # 7-year HIPAA retention
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Purpose
+          Value: "CloudTrailAuditLogs"
+        - Key: Compliance
+          Value: "HIPAA-Req164-312b-PCI-Req10"
+
+  CloudTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CloudTrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt CloudTrailBucket.Arn
+            Condition:
+              StringEquals:
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail"
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${CloudTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                "s3:x-amz-acl": "bucket-owner-full-control"
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail"
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt CloudTrailBucket.Arn
+              - !Sub "${CloudTrailBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+# =============================================================================
+# 6. IAM ROLES & POLICIES — 4 roles mapped to 4-employee org structure
+#    Represents: HIPAA §164.312(a)(1) Access Control — Unique User ID
+#                PCI-DSS Req. 7 & 8 — Least privilege, identity controls
+#                NIST SP 800-66r2 AC-2, AC-3
+#                NIST SP 800-144 §4.3 — Identity and access management in cloud
+#    NOTE: Role trust policies use account root as principal for lab simplicity.
+#          In production, create individual IAM users for each of the 4 staff
+#          and assign them to these roles via IAM Identity Center (SSO).
+# =============================================================================
+
+  # Clinical Staff Role — read-only access to PHI bucket
+  ClinicalStaffRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-clinical-staff"
+      Description: >
+        Clinical staff: read PHI documents, no write/delete.
+        Represents HIPAA 164.312(a)(1) minimum necessary access.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                "aws:MultiFactorAuthPresent": "true"   # MFA required
+      Policies:
+        - PolicyName: ClinicalPHIReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadPHIDocuments
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt PHIDocumentsBucket.Arn
+                  - !Sub "${PHIDocumentsBucket.Arn}/*"
+              - Sid: DenyDeleteAlways
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:PutBucketPolicy
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-MinimumNecessary"
+
+  # Billing Staff Role — billing records only, no clinical PHI
+  BillingStaffRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-billing-staff"
+      Description: >
+        Billing staff: access billing records in S3. No clinical PHI access.
+        Represents PCI-DSS Req. 7 need-to-know principle.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                "aws:MultiFactorAuthPresent": "true"
+      Policies:
+        - PolicyName: BillingRecordsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadBillingPrefix
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt PHIDocumentsBucket.Arn
+                  - !Sub "${PHIDocumentsBucket.Arn}/billing/*"
+                Condition:
+                  StringLike:
+                    "s3:prefix": ["billing/*"]
+              - Sid: DenyNonBillingAccess
+                Effect: Deny
+                Action: s3:GetObject
+                Resource: !Sub "${PHIDocumentsBucket.Arn}/clinical/*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "PCI-DSS-Req7"
+
+  # IT Admin Role — full access with MFA, cannot disable CloudTrail
+  ITAdminRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-it-admin"
+      Description: >
+        IT administrator: full access with MFA enforced.
+        Explicit deny on disabling CloudTrail (HIPAA audit control protection).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                "aws:MultiFactorAuthPresent": "true"
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/PowerUserAccess
+      Policies:
+        - PolicyName: ProtectAuditControls
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DenyDisableCloudTrail
+                Effect: Deny
+                Action:
+                  - cloudtrail:DeleteTrail
+                  - cloudtrail:StopLogging
+                  - cloudtrail:UpdateTrail
+                Resource: "*"
+              - Sid: DenyDeleteLogGroups
+                Effect: Deny
+                Action:
+                  - logs:DeleteLogGroup
+                  - logs:DeleteLogStream
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/cloudtrail/*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-164-312b-AuditProtection"
+
+  # Read-Only Role — for auditors and students to review without changing anything
+  ReadOnlyAuditorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-auditor-readonly"
+      Description: >
+        Read-only auditor role: view all resources, no changes permitted.
+        Use for professor/peer review of lab environment.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess
+        - arn:aws:iam::aws:policy/SecurityAudit
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Purpose
+          Value: "AcademicAudit"
+
+# =============================================================================
+# 7. RDS — Encrypted PostgreSQL (Free Tier: db.t3.micro, Single-AZ)
+#    Represents: HIPAA §164.312(a)(2)(iv) Encryption at rest
+#                PCI-DSS Req. 3.4 — Protect stored data
+#                NIST SP 800-66r2 SC-28
+#    NOTE: Single-AZ for free tier. Production requires Multi-AZ.
+# =============================================================================
+
+  RDSSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${ProjectName}-rds-subnet-group"
+      DBSubnetGroupDescription: Private subnets for RDS ePHI data tier - no public accessibility
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-ePHI-Isolation"
+
+  RDSParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub "${ProjectName}-postgres-params"
+      Description: "PostgreSQL parameters enforcing TLS and audit logging"
+      Family: postgres15
+      Parameters:
+        rds.force_ssl: "1"           # Enforce TLS - PCI-DSS Req 4.2.1
+        log_connections: "1"         # Log all connections - HIPAA audit
+        log_disconnections: "1"      # Log disconnections
+        log_duration: "1"            # Log query duration
+        log_min_duration_statement: "1000"  # Log queries > 1 second
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS-TLS-Audit"
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-postgres"
+      DBName: [CLIENT ORGANIZATION REDACTED]lab
+      DBInstanceClass: db.t3.micro      # LAB: free tier eligible (production = db.t3.medium)
+      Engine: postgres
+      EngineVersion: "15.13"
+      MasterUsername: dbadmin
+      MasterUserPassword: !Ref DBPassword
+      AllocatedStorage: "20"            # LAB: 20 GB free tier max (production = 100 GB, ~$23/mo)
+      StorageType: gp2
+      StorageEncrypted: true            # Encrypted at rest - HIPAA S.164.312(a)(2)(iv) Required
+      # KmsKeyId not specified = AWS-managed key (free lab) vs CMK $1/mo (production)
+      MultiAZ: false                    # LAB ONLY - production uses Multi-AZ (~$200-$230/mo PAYG)
+      PubliclyAccessible: false         # Never publicly accessible - ePHI isolation
+      DBSubnetGroupName: !Ref RDSSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBParameterGroupName: !Ref RDSParameterGroup
+      BackupRetentionPeriod: 7          # 7-day automated backups
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:05:00-sun:06:00"
+      DeletionProtection: true          # Prevent accidental deletion
+      EnableCloudwatchLogsExports:
+        - postgresql
+        - upgrade
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: DataClass
+          Value: "PHI-Confidential"
+        - Key: Compliance
+          Value: "HIPAA-SC28-PCI-Req3-SingleAZ-LAB"
+        - Key: LabNote
+          Value: "Production requires Multi-AZ - free tier limitation"
+
+# =============================================================================
+# 8. SECRETS MANAGER
+#    Represents: HIPAA §164.312(a)(2)(iv) — credential protection
+#                PCI-DSS Req. 8.6 — system/application account management
+#                NIST SP 800-66r2 IA-5
+# =============================================================================
+
+  DBCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/rds/master-credentials"
+      Description: >
+        RDS master credentials for [CLIENT ORGANIZATION REDACTED] lab database.
+        Represents secure credential storage per HIPAA 164.312(a)(2)(iv)
+        and PCI-DSS Req 8.6. In production, enable automatic rotation.
+      SecretString: !Sub |
+        {
+          "username": "dbadmin",
+          "password": "${DBPassword}",
+          "engine": "postgres",
+          "host": "${RDSInstance.Endpoint.Address}",
+          "port": "5432",
+          "dbname": "[CLIENT ORGANIZATION REDACTED]lab"
+        }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-PCI-DSS-CredentialMgmt"
+
+  # Placeholder secret for Optimantra EHR integration
+  OptimantraAPISecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/integrations/optimantra-api"
+      Description: >
+        Optimantra EHR API credentials placeholder.
+        Replace SecretString value with actual credentials after deployment.
+        Represents PCI-DSS Req 8.6 and NIST IA-5 authenticator management.
+      SecretString: |
+        {
+          "api_key": "REPLACE_WITH_ACTUAL_API_KEY",
+          "api_secret": "REPLACE_WITH_ACTUAL_SECRET",
+          "endpoint": "https://app.optimantra.com/api/v1",
+          "note": "Replace these placeholder values with real credentials"
+        }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Integration
+          Value: "Optimantra-EHR"
+        - Key: Compliance
+          Value: "PCI-DSS-Req8-NIST-IA5"
+
+  # Placeholder for Stripe payment integration
+  StripeAPISecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/integrations/stripe-api"
+      Description: >
+        Stripe payment processing API keys placeholder.
+        Store publishable and secret keys here - never in application code.
+        Represents PCI-DSS Req 8.6 - system credential management.
+      SecretString: |
+        {
+          "publishable_key": "pk_test_REPLACE_WITH_ACTUAL",
+          "secret_key": "sk_test_REPLACE_WITH_ACTUAL",
+          "webhook_secret": "whsec_REPLACE_WITH_ACTUAL",
+          "note": "Replace these placeholder values with real Stripe keys"
+        }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Integration
+          Value: "Stripe-Payments"
+        - Key: Compliance
+          Value: "PCI-DSS-Req3-Req8"
+
+  # Placeholder secret for Fiserv payment integration
+  FiservAPISecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/integrations/fiserv-api"
+      Description: >
+        Fiserv payment processor API credentials placeholder.
+        Replace SecretString value with actual credentials after deployment.
+        Raw PAN must never be stored here - use Fiserv tokenization exclusively.
+        Represents PCI-DSS Req 8.6 - system/application account management.
+      SecretString: |
+        {
+          "api_key": "REPLACE_WITH_ACTUAL_API_KEY",
+          "api_secret": "REPLACE_WITH_ACTUAL_SECRET",
+          "merchant_id": "REPLACE_WITH_MERCHANT_ID",
+          "endpoint": "https://api.fiserv.com/",
+          "note": "Replace these placeholder values with real Fiserv credentials"
+        }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Integration
+          Value: "Fiserv-Payments"
+        - Key: Compliance
+          Value: "PCI-DSS-Req3-Req8-NoPAN"
+
+# =============================================================================
+# 9. CLOUDTRAIL
+#    Represents: HIPAA §164.312(b) Audit Controls (REQUIRED)
+#                PCI-DSS Req. 10.2 — Implement audit logs
+#                NIST SP 800-66r2 AU-2 Event Logging
+# =============================================================================
+
+  CloudTrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/cloudtrail/${ProjectName}"
+      RetentionInDays: 365
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-164-312b-AuditControl"
+
+  CloudTrailRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-cloudtrail-cw-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudTrailToCloudWatch
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${CloudTrailLogGroup.Arn}:*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  LabTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: CloudTrailBucketPolicy
+    Properties:
+      TrailName: !Sub "${ProjectName}-trail"
+      S3BucketName: !Ref CloudTrailBucket
+      IncludeGlobalServiceEvents: true   # Capture IAM events
+      IsMultiRegionTrail: false          # Single region for lab
+      EnableLogFileValidation: true      # SHA-256 tamper detection - HIPAA
+      IsLogging: true
+      CloudWatchLogsLogGroupArn: !GetAtt CloudTrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailRole.Arn
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::S3::Object
+              Values:
+                - !Sub "${PHIDocumentsBucket.Arn}/"  # Log all S3 PHI access
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-164-312b-PCI-Req10-AU2"
+
+# =============================================================================
+# 10. CLOUDWATCH — Metric filters and HIPAA-required alarms
+#     Represents: HIPAA §164.308(a)(1)(ii)(D) — Activity review
+#                 PCI-DSS Req. 10.6 — Review logs
+#                 NIST SP 800-66r2 AU-6
+# =============================================================================
+
+  # ── Metric Filters ─────────────────────────────────────────────────────────
+
+  UnauthorizedAPICallsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-unauthorized-api-calls"
+      FilterPattern: >-
+        { ($.errorCode = "AccessDenied") || ($.errorCode = "UnauthorizedOperation") }
+      MetricTransformations:
+        - MetricName: UnauthorizedAPICalls
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  RootAccountLoginFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-root-account-login"
+      FilterPattern: >-
+        { $.userIdentity.type = "Root" && $.userIdentity.invokedBy NOT EXISTS
+          && $.eventType != "AwsServiceEvent" }
+      MetricTransformations:
+        - MetricName: RootAccountLogin
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  MFADisableFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-mfa-disable"
+      FilterPattern: >-
+        { $.eventName = "DeleteVirtualMFADevice"
+          || $.eventName = "DeactivateMFADevice" }
+      MetricTransformations:
+        - MetricName: MFADisabled
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  SecurityGroupChangeFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-sg-changes"
+      FilterPattern: >-
+        { $.eventName = "AuthorizeSecurityGroupIngress"
+          || $.eventName = "AuthorizeSecurityGroupEgress"
+          || $.eventName = "RevokeSecurityGroupIngress"
+          || $.eventName = "RevokeSecurityGroupEgress"
+          || $.eventName = "CreateSecurityGroup"
+          || $.eventName = "DeleteSecurityGroup" }
+      MetricTransformations:
+        - MetricName: SecurityGroupChanges
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  CloudTrailStopFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-cloudtrail-stop"
+      FilterPattern: >-
+        { $.eventName = "StopLogging"
+          || $.eventName = "DeleteTrail"
+          || $.eventName = "UpdateTrail" }
+      MetricTransformations:
+        - MetricName: CloudTrailChanges
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  IAMPolicyChangeFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-iam-policy-changes"
+      FilterPattern: >-
+        { $.eventName = "DeleteGroupPolicy"
+          || $.eventName = "DeleteRolePolicy"
+          || $.eventName = "DeleteUserPolicy"
+          || $.eventName = "PutGroupPolicy"
+          || $.eventName = "PutRolePolicy"
+          || $.eventName = "PutUserPolicy"
+          || $.eventName = "CreatePolicy"
+          || $.eventName = "DeletePolicy"
+          || $.eventName = "AttachRolePolicy"
+          || $.eventName = "DetachRolePolicy" }
+      MetricTransformations:
+        - MetricName: IAMPolicyChanges
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  S3BucketPolicyChangeFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterName: !Sub "${ProjectName}-s3-policy-changes"
+      FilterPattern: >-
+        { $.eventName = "PutBucketAcl"
+          || $.eventName = "PutBucketPolicy"
+          || $.eventName = "PutBucketCors"
+          || $.eventName = "PutBucketLifecycle"
+          || $.eventName = "PutBucketReplication"
+          || $.eventName = "DeleteBucketPolicy"
+          || $.eventName = "DeleteBucketLifecycle" }
+      MetricTransformations:
+        - MetricName: S3BucketPolicyChanges
+          MetricNamespace: !Sub "${ProjectName}/SecurityMetrics"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  # ── CloudWatch Alarms ──────────────────────────────────────────────────────
+
+  UnauthorizedAPIAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-UnauthorizedAPICalls"
+      AlarmDescription: >
+        HIPAA S.164.308(a)(1) | PCI-DSS Req 10.6
+        Alert on unauthorized API calls - possible credential compromise or
+        misconfigured IAM policy.
+      MetricName: UnauthorizedAPICalls
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+      OKActions: [!Ref SecurityAlertsTopic]
+
+  RootLoginAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-RootAccountLogin"
+      AlarmDescription: >
+        HIPAA S.164.312(a)(1) | PCI-DSS Req 8.2.1
+        Root account login detected. Root should never be used for
+        routine operations. Investigate immediately.
+      MetricName: RootAccountLogin
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  MFADisableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-MFADisabled"
+      AlarmDescription: >
+        HIPAA S.164.312(d) | PCI-DSS Req 8.3
+        MFA device deactivated or deleted. This is a critical HIPAA
+        and PCI-DSS control violation - investigate immediately.
+      MetricName: MFADisabled
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  CloudTrailStopAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-CloudTrailStopped"
+      AlarmDescription: >
+        HIPAA S.164.312(b) CRITICAL | PCI-DSS Req 10.5
+        CloudTrail logging was stopped or deleted. This disables the
+        audit control required by HIPAA. Respond immediately.
+      MetricName: CloudTrailChanges
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  SecurityGroupChangeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-SecurityGroupChanged"
+      AlarmDescription: >
+        PCI-DSS Req 1.2 | NIST SC-7
+        Security group rule changed. Verify this was an authorized
+        change - unauthorized changes may open network access to PHI.
+      MetricName: SecurityGroupChanges
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  IAMPolicyChangeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-IAMPolicyChanged"
+      AlarmDescription: >
+        PCI-DSS Req 7 | HIPAA S.164.312(a)(1)
+        IAM policy modified. Unauthorized IAM changes could grant
+        excessive access to PHI or payment data.
+      MetricName: IAMPolicyChanges
+      Namespace: !Sub "${ProjectName}/SecurityMetrics"
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  BillingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-BillingThreshold"
+      AlarmDescription: >
+        Lab cost control - estimated charges exceed $10 USD.
+        Review AWS Cost Explorer to identify unexpected spend.
+        Free tier limits may have been exceeded.
+      MetricName: EstimatedCharges
+      Namespace: AWS/Billing
+      Dimensions:
+        - Name: Currency
+          Value: USD
+      Statistic: Maximum
+      Period: 86400    # 24 hours
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+# =============================================================================
+# 11. GUARDDUTY (30-day free trial)
+#     Represents: HIPAA §164.308(a)(6) Security Incident Procedures
+#                 PCI-DSS Req. 12.10 — Incident response
+#                 NIST SP 800-66r2 IR-4 Incident Handling
+# =============================================================================
+
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: GuardDutyEnabled
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: SIX_HOURS
+      DataSources:
+        S3Logs:
+          Enable: true     # Monitor S3 PHI bucket access patterns
+          # Note: CloudTrail monitoring is automatic in GuardDuty — no separate config needed
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Compliance
+          Value: "HIPAA-164-308a6-PCI-Req12"
+
+# =============================================================================
+# OUTPUTS — Resource identifiers for post-deployment reference
+# =============================================================================
+
+Outputs:
+
+  VPCId:
+    Description: "VPC ID - represents HIPAA S164.312(e)(1) network isolation"
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${ProjectName}-VPCId"
+
+  PrivateSubnetA:
+    Description: "Private subnet A - ePHI workloads only"
+    Value: !Ref PrivateSubnetA
+
+  PrivateSubnetB:
+    Description: "Private subnet B - ePHI workloads only (required for RDS)"
+    Value: !Ref PrivateSubnetB
+
+  PHIBucketName:
+    Description: "PHI Documents S3 bucket - encrypted with SSE-KMS"
+    Value: !Ref PHIDocumentsBucket
+    Export:
+      Name: !Sub "${ProjectName}-PHIBucket"
+
+  CloudTrailBucketName:
+    Description: "CloudTrail audit log bucket - 7-year retention"
+    Value: !Ref CloudTrailBucket
+
+  RDSEndpoint:
+    Description: "RDS PostgreSQL endpoint - Single-AZ lab instance"
+    Value: !GetAtt RDSInstance.Endpoint.Address
+    Export:
+      Name: !Sub "${ProjectName}-RDSEndpoint"
+
+  RDSPort:
+    Description: "RDS PostgreSQL port"
+    Value: !GetAtt RDSInstance.Endpoint.Port
+
+  DBCredentialsSecretARN:
+    Description: "Secrets Manager ARN for RDS credentials"
+    Value: !Ref DBCredentialsSecret
+
+  ClinicalStaffRoleARN:
+    Description: "IAM Role ARN - Clinical Staff (read-only PHI, MFA required)"
+    Value: !GetAtt ClinicalStaffRole.Arn
+
+  BillingStaffRoleARN:
+    Description: "IAM Role ARN - Billing Staff (billing prefix only, MFA required)"
+    Value: !GetAtt BillingStaffRole.Arn
+
+  ITAdminRoleARN:
+    Description: "IAM Role ARN - IT Admin (PowerUser + audit protection, MFA required)"
+    Value: !GetAtt ITAdminRole.Arn
+
+  AuditorRoleARN:
+    Description: "IAM Role ARN - Read-Only Auditor (for professor/peer review)"
+    Value: !GetAtt ReadOnlyAuditorRole.Arn
+
+  SecurityAlertsTopicARN:
+    Description: "SNS Topic ARN - confirm email subscription after deployment"
+    Value: !Ref SecurityAlertsTopic
+
+  GuardDutyDetectorId:
+    Condition: GuardDutyEnabled
+    Description: "GuardDuty Detector ID - 30-day free trial"
+    Value: !Ref GuardDutyDetector
+
+  DeploymentNotes:
+    Description: "Post-deployment steps and lab notes"
+    Value: !Sub |
+      =====================================================================
+      [CLIENT ORGANIZATION REDACTED] LAB - POST-DEPLOYMENT CHECKLIST
+      =====================================================================
+      1. CONFIRM SNS email subscription (check ${NotificationEmail} inbox).
+      2. Enable MFA on the AWS root account if not already done.
+      3. Create IAM users and assign them the appropriate roles above.
+      4. Replace placeholder values in Secrets Manager:
+         - ${ProjectName}/integrations/optimantra-api
+         - ${ProjectName}/integrations/stripe-api
+         - ${ProjectName}/integrations/fiserv-api
+      5. Upload a test document to the PHI bucket and verify encryption tag.
+      6. Check CloudTrail is logging in the AWS Console.
+      7. Trigger a test alarm: attempt an unauthorized S3 access.
+      8. Review GuardDuty findings dashboard after 24 hours.
+      9. Screenshot all dashboards for Appendix D of your capstone report.
+      10. LAB DECOMMISSION: Delete stack when demo is complete to stop costs.
+          NOTE: S3 buckets and RDS have DeletionPolicy=Retain - delete manually.
+      =====================================================================
+      PRODUCTION DEVIATIONS (document these in your paper):
+      - RDS: db.t3.micro Single-AZ (production = db.t3.medium Multi-AZ, ~$200-$230/mo PAYG)
+      - RDS storage: 20 GB (production = 100 GB provisioned)
+      - AWS-managed KMS keys (production = 4 CMKs, $1/key/month)
+      - No NAT Gateway (production = 2x NAT GW, ~$66-$80/mo, 25-75 GB/mo outbound assumed)
+      - No WAF (production = $10-$20/month - documented in impl plan S.4)
+      - CloudTrail: single-region (production = all-region trail)
+      - IAM: root principal in trust policy (production = IAM Identity Center SSO)
+      - This environment is a prospective proof-of-concept - no production ePHI used
+      =====================================================================

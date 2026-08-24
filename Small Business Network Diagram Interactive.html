@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>[CLIENT ORGANIZATION REDACTED] — AWS Network Architecture Diagram</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0D1B2A; color: #fff; font-family: Arial, sans-serif; min-height: 100vh; }
+
+  #header { padding: 16px 24px 0; border-bottom: 1px solid #1E3A5F; }
+  #header h1 { font-size: 18px; font-weight: 800; }
+  #header .sub { font-size: 11px; color: #7BA7CC; margin-top: 3px; }
+  #header .eyebrow { font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: #4A90C4; margin-bottom: 4px; }
+
+  #controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px 0 12px; }
+  #controls span { font-size: 10px; color: #7BA7CC; }
+  .filter-btn {
+    padding: 4px 10px; border-radius: 14px; border: 1.5px solid currentColor;
+    background: transparent; font-size: 10px; font-weight: 700; cursor: pointer;
+    letter-spacing: .04em; transition: background .15s, color .15s;
+  }
+  .filter-btn.active { color: #fff !important; }
+  .clear-btn {
+    padding: 4px 10px; border-radius: 14px; border: 1px solid #445566;
+    background: transparent; color: #7BA7CC; font-size: 10px; cursor: pointer;
+  }
+
+  #legend { display: flex; flex-wrap: wrap; gap: 18px; padding: 6px 0 10px; }
+  .legend-item { display: flex; align-items: center; gap: 6px; font-size: 10px; color: #7BA7CC; }
+
+  #main { display: flex; }
+  #layer-labels { width: 64px; flex-shrink: 0; padding-top: 50px; }
+  .layer-label-slot {
+    display: flex; align-items: flex-start; justify-content: center;
+    position: relative;
+  }
+  .layer-label-inner {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .layer-label-text {
+    writing-mode: vertical-rl; transform: rotate(180deg);
+    font-size: 11px; font-weight: 700; letter-spacing: 0; text-transform: uppercase;
+    white-space: nowrap; transform-origin: center center;
+  }
+
+  #diagram-wrap { flex: 1; overflow-x: auto; }
+  svg { display: block; }
+
+  #detail-panel {
+    margin: 0 24px 16px;
+    padding: 14px 18px;
+    border-radius: 10px;
+    border: 1.5px solid #2E6DB4;
+    background: #122035;
+    display: none;
+  }
+  #detail-panel.visible { display: block; }
+  #detail-panel .dp-top { display: flex; gap: 14px; align-items: flex-start; }
+  #detail-panel .dp-icon { font-size: 30px; }
+  #detail-panel .dp-body { flex: 1; }
+  #detail-panel .dp-name { font-size: 15px; font-weight: 800; color: #fff; }
+  #detail-panel .dp-badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; }
+  .dp-badge { font-size: 9px; font-weight: 700; padding: 2px 7px; border-radius: 4px; }
+  #detail-panel .dp-desc { font-size: 12px; color: #CBD5E0; line-height: 1.6; margin-bottom: 10px; }
+  #detail-panel .dp-flows-label { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; color: #7BA7CC; margin-bottom: 5px; }
+  #detail-panel .dp-flows { display: flex; flex-wrap: wrap; gap: 5px; }
+  .flow-chip { font-size: 10px; padding: 3px 9px; border-radius: 12px; cursor: pointer; border: 1px solid; transition: opacity .15s; }
+  .flow-chip:hover { opacity: .8; }
+  #detail-panel .dp-close { background: none; border: none; cursor: pointer; color: #7BA7CC; font-size: 18px; padding: 2px 6px; }
+
+  #stats { border-top: 1px solid #1E3A5F; padding: 10px 24px; display: flex; gap: 24px; flex-wrap: wrap; align-items: center; }
+  .stat { text-align: center; }
+  .stat .val { font-size: 17px; font-weight: 800; color: #4A90C4; }
+  .stat .lbl { font-size: 8px; color: #7BA7CC; text-transform: uppercase; letter-spacing: .1em; }
+  #stats .credit { margin-left: auto; font-size: 9px; color: #2E4A6A; }
+</style>
+</head>
+<body>
+
+<div id="header">
+  <div class="eyebrow">[TEAM NAME REDACTED] · CYB 699C · National University · Capstone Spring 2026</div>
+  <h1>[CLIENT ORGANIZATION REDACTED]</h1>
+  <div class="sub">AWS Migration · Network Architecture Diagram · HIPAA + PCI-DSS</div>
+  <div id="controls">
+    <span>Filter layer:</span>
+    <button class="filter-btn" data-layer="patient"    style="color:#0E7F6E">Patient / External</button>
+    <button class="filter-btn" data-layer="edge"       style="color:#6B3FA0">Edge &amp; Access</button>
+    <button class="filter-btn" data-layer="saas"       style="color:#B45309">SaaS Integrations</button>
+    <button class="filter-btn" data-layer="app"        style="color:#2E6DB4">AWS App &amp; Data</button>
+    <button class="filter-btn" data-layer="compliance" style="color:#1A7A4A">Compliance</button>
+    <button class="filter-btn" data-layer="onprem"     style="color:#4A5568">On-Premise</button>
+    <button class="clear-btn" id="clear-btn" style="display:none">Clear ✕</button>
+  </div>
+  <div id="legend">
+    <div class="legend-item">
+      <svg width="32" height="10"><line x1="0" y1="5" x2="26" y2="5" stroke="#7BA7CC" stroke-width="1.5"/><polygon points="21,2 27,5 21,8" fill="#7BA7CC"/></svg>
+      Encrypted data flow
+    </div>
+    <div class="legend-item">
+      <svg width="32" height="10"><line x1="0" y1="5" x2="26" y2="5" stroke="#7BA7CC" stroke-width="1.5" stroke-dasharray="4,3"/><polygon points="21,2 27,5 21,8" fill="#7BA7CC"/></svg>
+      Credential / config reference
+    </div>
+    <div class="legend-item">💡 Click any node for details · Shift+click to multi-select</div>
+  </div>
+</div>
+
+<div id="main">
+  <div id="layer-labels"></div>
+  <div id="diagram-wrap"><svg id="diagram"></svg></div>
+</div>
+
+<div id="detail-panel">
+  <div class="dp-top">
+    <div class="dp-icon" id="dp-icon"></div>
+    <div class="dp-body">
+      <div class="dp-name" id="dp-name"></div>
+      <div class="dp-badges" id="dp-badges"></div>
+      <div class="dp-desc" id="dp-desc"></div>
+      <div class="dp-flows-label">Connected Flows</div>
+      <div class="dp-flows" id="dp-flows"></div>
+    </div>
+    <button class="dp-close" id="dp-close">✕</button>
+  </div>
+</div>
+
+<div id="stats">
+  <div class="stat"><div class="val" id="stat-nodes"></div><div class="lbl">Nodes</div></div>
+  <div class="stat"><div class="val" id="stat-flows"></div><div class="lbl">Data Flows</div></div>
+  <div class="stat"><div class="val" id="stat-aws"></div><div class="lbl">AWS Services</div></div>
+  <div class="stat"><div class="val" id="stat-saas"></div><div class="lbl">SaaS Integrations</div></div>
+  <div class="stat"><div class="val" id="stat-baa"></div><div class="lbl">BAA Required</div></div>
+  <div class="stat"><div class="val" id="stat-pci"></div><div class="lbl">PCI Scope</div></div>
+  <div class="credit">[TEAM NAME REDACTED] · CYB 699C · National University · Spring 2026</div>
+</div>
+
+<script>
+const C = {
+  navy:"#1B4F8A", blue:"#2E6DB4", sky:"#4A90C4", teal:"#0E7F6E",
+  green:"#1A7A4A", amber:"#B45309", orange:"#C45911", red:"#B83232",
+  purple:"#6B3FA0", gray:"#4A5568", light:"#F0F6FF", white:"#FFFFFF",
+  bg:"#0D1B2A", panel:"#122035", border:"#1E3A5F",
+};
+
+const LAYERS = [
+  {id:"patient",    label:"Patient / External",      color:C.teal,   y:0},
+  {id:"edge",       label:"Edge & Access Control",   color:C.purple, y:1},
+  {id:"saas",       label:"SaaS Integrations",       color:C.amber,  y:2},
+  {id:"app",        label:"AWS Private App & Data",  color:C.blue,   y:3},
+  {id:"compliance", label:"Compliance & Monitoring", color:C.green,  y:4},
+  {id:"onprem",     label:"On-Premise",              color:C.gray,   y:5},
+];
+
+const NODES = [
+  {id:"patient_portal",layer:"patient",   col:1,  label:"Patient Portal",     icon:"👤",tag:"Optimantra", detail:"Patients access scheduling, records, and secure messaging via Optimantra's cloud portal. All traffic is TLS 1.2+ encrypted in transit. BAA required with Optimantra before any ePHI flows."},
+  {id:"telehealth",    layer:"patient",   col:3,  label:"Telehealth",         icon:"📹",tag:"Doxy.me",   detail:"HIPAA-compliant video visits via Doxy.me Professional (~$35/provider/month). BAA required. No PHI stored in video stream. Patients join via browser link — no app install required."},
+  {id:"patient_msg",   layer:"patient",   col:5,  label:"Secure Messaging",   icon:"💬",tag:"Klara",     detail:"Encrypted two-way patient texting via Klara. Replaces unsecured SMS. BAA required before activation. Reduces phone tag and supports asynchronous care coordination."},
+
+  {id:"cloudfront",    layer:"edge",      col:0,  label:"CloudFront + WAF",   icon:"🛡️",tag:"AWS Edge",  detail:"AWS CloudFront CDN with WAF protecting all public endpoints. Managed rule sets: Core Rule Set, Known Bad Inputs, SQL injection protection. Rate limiting: 2,000 req/5 min. WAF logs to S3 (KMS encrypted), retained 1 year. HIPAA §164.306(a)(1)."},
+  {id:"route53",       layer:"edge",      col:2,  label:"Route 53",           icon:"🌐",tag:"AWS DNS",   detail:"AWS Route 53 DNS with health checks and failover routing. Hosted zone $0.50/month. Points clinic subdomains to CloudFront and ALB. Automatic failover to secondary AZ if primary becomes unhealthy."},
+  {id:"iam_center",    layer:"edge",      col:4,  label:"IAM Identity Center",icon:"🔐",tag:"AWS IAM",   detail:"Centralized SSO federated with Microsoft Entra ID via SAML 2.0. MFA enforced for all staff. Role-based permission sets: ClinicalStaff (read PHI), BillingStaff (billing prefix only), ITAdmin (PowerUser + audit protection), ReadOnly (auditor). HIPAA §164.312(a)(1). PCI-DSS Req. 8."},
+  {id:"m365",          layer:"edge",      col:6,  label:"Microsoft 365",      icon:"📧",tag:"BAA Req.",  detail:"Email (Outlook), Teams, SharePoint. BAA required — use M365 Business Standard or higher. $12.50/user/month × 4 staff. MFA enforced via Conditional Access. Microsoft Intune MDM included for endpoint management. HIPAA §164.308(a)(5)."},
+
+  {id:"optimantra",    layer:"saas",      col:0,  label:"Optimantra EHR",     icon:"🏥",tag:"BAA Req.",  detail:"Cloud EHR — patient records, scheduling, billing, patient portal. $100/year base + $25/clinical staff; clerical staff free. BAA must be executed before any AWS data integration. HIPAA §164.308(b)(1). Verify PrivateLink or IP whitelisting capability."},
+  {id:"stripe",        layer:"saas",      col:2,  label:"Stripe Payments",    icon:"💳",tag:"PCI Scope", detail:"Redirect-based payment processing. Stripe.js tokenization keeps raw PAN off [CLIENT ORGANIZATION REDACTED] infrastructure — likely qualifies for SAQ A. API keys stored exclusively in AWS Secrets Manager. Stripe Radar fraud detection enabled. Webhook signature verification required."},
+  {id:"fiserv",        layer:"saas",      col:4,  label:"Fiserv",             icon:"🏦",tag:"PCI Scope", detail:"Secondary payment processor. All API credentials in Secrets Manager. TLS 1.2+ on all API calls. Annual PCI compliance certificate review required. Confirm SAQ scope with Fiserv compliance team."},
+  {id:"availity",      layer:"saas",      col:6,  label:"Availity / BlueCross",icon:"📋",tag:"BAA Req.", detail:"Insurance clearinghouse (Availity) and BlueCross payer portal. BAA required with Availity. HTTPS/TLS 1.2+ for all API calls. All API calls logged via CloudTrail and CloudWatch. IP whitelisting via Elastic IPs on NAT Gateways where supported."},
+
+  {id:"vpc",           layer:"app",       col:0,  label:"Amazon VPC",         icon:"🔒",tag:"10.0.0.0/16",detail:"Dedicated VPC (CIDR: 10.0.0.0/16). Public subnets (10.0.1.0/24 per AZ) for ALB and NAT. Private subnets (10.0.10-11.0/24) for RDS and app tier. All ePHI in private subnets only. VPC Flow Logs → CloudWatch (1-year retention). Network ACLs deny all external traffic to private subnets. HIPAA §164.312(e)(1)."},
+  {id:"alb",           layer:"app",       col:2,  label:"App Load Balancer",  icon:"⚖️",tag:"HTTPS Only",detail:"Application Load Balancer in public subnet. TLS 1.2+ enforced — HTTP redirected to HTTPS. ACM-managed certificates with auto-renewal. Routes traffic to private app tier EC2 or container workloads. Health checks on all registered targets."},
+  {id:"rds",           layer:"app",       col:4,  label:"Amazon RDS",         icon:"🗄️",tag:"Encrypted", detail:"PostgreSQL on db.t3.micro (lab free-tier) / db.t3.medium (production). Encrypted at rest with KMS. SSL enforced (rds.force_ssl=1). Multi-AZ in production (RTO < 2 min). 35-day automated backups. Enhanced Monitoring at 60-second granularity. HIPAA §164.312(a)(2)(iv). PCI-DSS Req. 3.4."},
+  {id:"s3",            layer:"app",       col:6,  label:"Amazon S3",          icon:"📦",tag:"SSE-KMS",   detail:"PHI document and image storage. SSE-KMS default encryption. Bucket policy denies unencrypted uploads. S3 Versioning enabled. Object Lock (Compliance mode, 1-year) on audit and backup buckets. Block Public Access at account level. Server Access Logging to dedicated logging bucket. HIPAA §164.312(a)(2)(iv). PCI-DSS Req. 3.4."},
+  {id:"kms",           layer:"app",       col:8,  label:"AWS KMS",            icon:"🗝️",tag:"4 CMKs",    detail:"4 Customer-Managed KMS Keys: RDS, S3-PHI, CloudTrail logs, Backup Vault. Annual automatic rotation. Key policies restrict usage to designated IAM roles (DataAdmin, BackupRole). 30-day deletion waiting period — dual approval required. Every Encrypt/Decrypt call logged in CloudTrail. NIST SP 800-66r2 SC-28. PCI-DSS Req. 3.5."},
+  {id:"secrets",       layer:"app",       col:10, label:"Secrets Manager",    icon:"🔑",tag:"Auto-Rotate",detail:"All third-party API credentials (Stripe, Fiserv, Optimantra, Availity) stored here — never in code or environment variables. Automatic rotation for RDS master credentials. Access granted via resource-based policies restricted to VPC (aws:SourceVpc condition). All API calls logged in CloudTrail. PCI-DSS Req. 8.6. NIST IA-5."},
+
+  {id:"cloudtrail",    layer:"compliance",col:0,  label:"CloudTrail",         icon:"📜",tag:"Audit Log", detail:"All-region trail logging all management events and S3 data events. SHA-256 log file validation detects tampering. Delivers to dedicated S3 bucket (KMS encrypted, separate from PHI data). Lifecycle: 90 days → Glacier → 7-year total retention. CloudWatch alarm on trail stop/delete. HIPAA §164.312(b) REQUIRED. PCI-DSS Req. 10.2."},
+  {id:"cloudwatch",    layer:"compliance",col:2,  label:"CloudWatch",         icon:"📊",tag:"7 Alarms",  detail:"7 CloudWatch metric filters: unauthorized API calls, root account login, MFA disable, security group changes, CloudTrail modifications, IAM policy changes, S3 bucket policy changes. All alarms route to SNS → IT admin email. Billing alarm at $10 threshold. VPC Flow Log anomaly dashboard. HIPAA §164.308(a)(1)(ii)(D). PCI-DSS Req. 10.6."},
+  {id:"guardduty",     layer:"compliance",col:4,  label:"GuardDuty",          icon:"🎯",tag:"ML Threats",detail:"ML-based threat detection across VPC Flow Logs, DNS query logs, and CloudTrail events. S3 Protection and Malware Protection enabled. High/Critical findings trigger EventBridge → Lambda → SNS notification + incident ticket. Review findings dashboard weekly — suppress known-good patterns. 30-day free trial. HIPAA §164.308(a)(6). PCI-DSS Req. 12.10."},
+  {id:"config",        layer:"compliance",col:6,  label:"AWS Config",         icon:"⚙️",tag:"Auto-Remediate",detail:"HIPAA Conformance Pack deployed. Active Config Rules: restricted-ssh, s3-bucket-public-read-prohibited, rds-encryption-enabled, mfa-enabled-for-iam-console-access, cloudtrail-enabled, kms-cmk-not-scheduled-for-deletion. Auto-remediation via Lambda for non-compliant S3 buckets and security groups. Findings route to SNS. NIST SP 800-66r2 CM-6. PCI-DSS Req. 10.5."},
+  {id:"securityhub",   layer:"compliance",col:8,  label:"Security Hub",       icon:"🏛️",tag:"GRC",       detail:"Aggregates findings from GuardDuty, Config, and Inspector. Standards enabled: AWS Foundational Security Best Practices v1.0.0, PCI DSS v3.2.1. Target: >90% passing controls. Custom Actions → EventBridge → Lambda for automated remediation. Weekly compliance score review with sponsor. NIST SP 800-66r2 SI-4. PCI-DSS Req. 12.4."},
+  {id:"backup",        layer:"compliance",col:10, label:"AWS Backup",         icon:"💾",tag:"Vault Lock", detail:"Policy-based backup plans: Daily (35-day retention), Weekly (1-year), Monthly (7-year). Cross-region copy to secondary AWS region for DR. Backup Vault Lock in Compliance mode — prevents deletion even by admins. Quarterly restore tests with documented RTO/RPO results. All vaults encrypted with Backup KMS CMK. HIPAA §164.308(a)(7)(ii)(A). PCI-DSS Req. 12.3.4."},
+
+  {id:"staff",         layer:"onprem",    col:1,  label:"Staff Endpoints",    icon:"💻",tag:"4 Laptops", detail:"4 managed laptops enrolled in Microsoft Intune MDM. Full-disk encryption enforced. Microsoft Defender EDR. Automated patching. Remote wipe capability for lost/stolen devices. Staff authenticate to AWS via IAM Identity Center SSO with MFA — no AWS credentials stored locally. HIPAA §164.310(d)(1). PCI-DSS Req. 12."},
+  {id:"fortinet",      layer:"onprem",    col:3,  label:"Fortinet Firewall",  icon:"🔥",tag:"On-Prem",   detail:"Existing Fortinet FortiGate hardware firewall at clinic perimeter. Stateful packet inspection. VPN capability for remote staff access. Separates clinic LAN from public internet. Firmware kept current — part of vulnerability management program. Managed firewall rules reviewed quarterly."},
+  {id:"internet",      layer:"onprem",    col:5,  label:"Internet (ISP)",     icon:"🌍",tag:"Fiber + 4G",detail:"Primary: Cox Business or AT&T Business Fiber (~$150–$300/month). Failover: T-Mobile or Verizon Business LTE/5G (~$50–$100/month). Both connections terminate at Fortinet with automatic failover. Redundant connectivity is critical for healthcare operations — downtime directly impacts patient care."},
+];
+
+const EDGES = [
+  {from:"patient_portal",to:"route53",    label:"HTTPS",           color:C.teal,  dashed:false},
+  {from:"telehealth",    to:"route53",    label:"HTTPS/WebRTC",    color:C.teal,  dashed:false},
+  {from:"patient_msg",   to:"route53",    label:"HTTPS",           color:C.teal,  dashed:false},
+  {from:"route53",       to:"cloudfront", label:"DNS resolve",     color:C.purple,dashed:false},
+  {from:"cloudfront",    to:"alb",        label:"Filtered HTTPS",  color:C.purple,dashed:false, labelX:188, labelY:344},
+  {from:"iam_center",    to:"vpc",        label:"SSO + MFA",       color:C.purple,dashed:false, labelSide:-1, labelOffset:50},
+  {from:"m365",          to:"iam_center", label:"SAML 2.0 fed.",   color:C.purple,dashed:true },
+  {from:"optimantra",    to:"secrets",    label:"API creds",       color:C.amber, dashed:true },
+  {from:"optimantra",    to:"s3",         label:"ePHI docs",       color:C.amber, dashed:false},
+  {from:"stripe",        to:"secrets",    label:"API keys",        color:C.amber, dashed:true,  labelOffset:30},
+  {from:"fiserv",        to:"secrets",    label:"API keys",        color:C.amber, dashed:true },
+  {from:"availity",      to:"secrets",    label:"API creds",       color:C.amber, dashed:true },
+  {from:"alb",           to:"rds",        label:"PostgreSQL/TLS",  color:C.blue,  dashed:false},
+  {from:"alb",           to:"s3",         label:"Object GET/PUT",  color:C.blue,  dashed:false, labelSide:-1, labelOffset:20},
+  {from:"rds",           to:"kms",        label:"Encrypt/Decrypt", color:C.sky,   dashed:true,  labelSide:-1, labelOffset:20},
+  {from:"s3",            to:"kms",        label:"SSE-KMS",         color:C.sky,   dashed:true },
+  {from:"vpc",           to:"alb",        label:"Private subnet",  color:C.blue,  dashed:false},
+  {from:"rds",           to:"cloudtrail", label:"DB audit events", color:C.green, dashed:true },
+  {from:"s3",            to:"cloudtrail", label:"Data events",     color:C.green, dashed:true },
+  {from:"vpc",           to:"cloudwatch", label:"Flow Logs",       color:C.green, dashed:true },
+  {from:"rds",           to:"backup",     label:"Daily backup",    color:C.green, dashed:false},
+  {from:"s3",            to:"backup",     label:"Object backup",   color:C.green, dashed:false},
+  {from:"cloudtrail",    to:"cloudwatch", label:"Log events",      color:C.green, dashed:false},
+  {from:"cloudtrail",    to:"guardduty",  label:"API events",      color:C.green, dashed:false},
+  {from:"guardduty",     to:"securityhub",label:"Findings",        color:C.green, dashed:false, labelSide:-1, labelOffset:20},
+  {from:"config",        to:"securityhub",label:"Compliance",      color:C.green, dashed:false},
+  {from:"cloudwatch",    to:"securityhub",label:"Metrics",         color:C.green, dashed:true },
+  {from:"internet",      to:"fortinet",   label:"ISP uplink",      color:C.gray,  dashed:false},
+  {from:"fortinet",      to:"staff",      label:"LAN",             color:C.gray,  dashed:false},
+  {from:"staff",         to:"iam_center", label:"SSO login",       color:C.gray,  dashed:false, labelX:255, labelY:502},
+  {from:"fortinet",      to:"cloudfront", label:"HTTPS egress",    color:C.gray,  dashed:false, labelX:170, labelY:650},
+];
+
+// Layout constants
+const LAYER_H = 130, LAYER_PAD = 28, NODE_W = 110, NODE_H = 72, COL_W = 112, SVG_W = 1310;
+
+function getLayer(id) { return LAYERS.find(l=>l.id===id); }
+function getNode(id)  { return NODES.find(n=>n.id===id); }
+
+function nodePos(node) {
+  const layer = getLayer(node.layer);
+  return {
+    x: 60 + node.col * COL_W + NODE_W/2,
+    y: layer.y * (LAYER_H + LAYER_PAD) + LAYER_H/2 + 50
+  };
+}
+
+const SVG_H = LAYERS.length * (LAYER_H + LAYER_PAD) + 100;
+
+// State
+let selectedId = null;
+let layerFilter = null;
+
+// ── Build SVG ──────────────────────────────────────────────────────────────
+const svg = document.getElementById('diagram');
+svg.setAttribute('width', SVG_W);
+svg.setAttribute('height', SVG_H);
+
+const NS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs={}, parent=null) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k,v] of Object.entries(attrs)) e.setAttribute(k,v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// Layer bands
+LAYERS.forEach(layer => {
+  el('rect', {x:0, y:layer.y*(LAYER_H+LAYER_PAD)+40, width:SVG_W, height:LAYER_H+4, fill:layer.color, opacity:0.04}, svg);
+  if (layer.y > 0) el('line', {x1:0,y1:layer.y*(LAYER_H+LAYER_PAD)+36,x2:SVG_W,y2:layer.y*(LAYER_H+LAYER_PAD)+36, stroke:C.border,strokeWidth:1,'stroke-dasharray':'3,6'}, svg);
+});
+
+// Compliance boundary
+const compLayer = getLayer('compliance');
+el('rect', {x:52,y:compLayer.y*(LAYER_H+LAYER_PAD)+36,width:SVG_W-104,height:LAYER_H+16, fill:'none',stroke:C.green,'stroke-width':1,'stroke-dasharray':'6,4',rx:6,opacity:0.3,id:'comp-box'}, svg);
+
+// Defs for arrowheads
+const defs = el('defs', {}, svg);
+
+// Build edge elements
+const edgeEls = EDGES.map((edge, i) => {
+  const fn = getNode(edge.from), tn = getNode(edge.to);
+  if (!fn || !tn) return null;
+  const fp = nodePos(fn), tp = nodePos(tn);
+  const dx = tp.x-fp.x, dy = tp.y-fp.y;
+  const angle = Math.atan2(dy,dx);
+  const sx = fp.x + Math.cos(angle)*(NODE_W/2+4);
+  const sy = fp.y + Math.sin(angle)*(NODE_H/2+4);
+  const ex = tp.x - Math.cos(angle)*(NODE_W/2+8);
+  const ey = tp.y - Math.sin(angle)*(NODE_H/2+8);
+  const mx = (sx+ex)/2, my = (sy+ey)/2;
+  const cpx = mx+(ey-sy)*0.15, cpy = my-(ex-sx)*0.15;
+
+  const markId = `arr-${i}`;
+  const mark = el('marker',{id:markId,markerWidth:6,markerHeight:6,refX:5,refY:3,orient:'auto'},defs);
+  el('path',{d:'M0,0 L0,6 L6,3 z',fill:edge.color},mark);
+
+  const g = el('g',{opacity:0.75,'data-from':edge.from,'data-to':edge.to},svg);
+  const path = el('path',{d:`M ${sx} ${sy} Q ${cpx} ${cpy} ${ex} ${ey}`,fill:'none',stroke:edge.color,'stroke-width':1.5,'marker-end':`url(#${markId})`},g);
+  if (edge.dashed) path.setAttribute('stroke-dasharray','5,4');
+
+  // ── Offset label clear of the arrow path ──────────────────────────────
+  // Midpoint on the quadratic bezier at t=0.5
+  const bx = 0.25*sx + 0.5*cpx + 0.25*ex;
+  const by = 0.25*sy + 0.5*cpy + 0.25*ey;
+  // Tangent at t=0.5: derivative of quadratic bezier
+  const tx0 = 0.5*(cpx-sx) + 0.5*(ex-cpx);
+  const ty0 = 0.5*(cpy-sy) + 0.5*(ey-cpy);
+  const tlen = Math.sqrt(tx0*tx0+ty0*ty0) || 1;
+  // Perpendicular (normal) unit vector — rotated 90° CCW
+  const nx = -ty0/tlen, ny = tx0/tlen;
+  // Offset distance: 14px above the arc (using the normal direction)
+  // For arrows going primarily left→right (horizontal), place above (ny negative in SVG)
+  // For arrows going primarily top→bottom (vertical), place to the right (nx positive)
+  // Always push label AWAY from the arc midpoint toward outside
+  // labelX/labelY: absolute override when no perpendicular position is clear
+  let lx, ly;
+  if (edge.labelX !== undefined && edge.labelY !== undefined) {
+    lx = edge.labelX; ly = edge.labelY;
+  } else {
+    const OFFSET = edge.labelOffset !== undefined ? edge.labelOffset : 15;
+    const dot = (bx-cpx)*nx + (by-cpy)*ny;
+    const sign = edge.labelSide !== undefined ? edge.labelSide : (dot >= 0 ? 1 : -1);
+    lx = bx + sign*nx*OFFSET;
+    ly = by + sign*ny*OFFSET;
+  }
+
+  // Background pill for readability
+  const txtLen = edge.label.length * 5.5 + 8;
+  const pill = el('rect',{x:lx-txtLen/2, y:ly-9, width:txtLen, height:13, rx:4,
+    fill:'#0D1B2A', stroke:edge.color, 'stroke-width':0.5, opacity:0.88}, g);
+
+  const lbl = el('text',{x:lx, y:ly, 'text-anchor':'middle', 'dominant-baseline':'middle',
+    'font-size':8.5, fill:edge.color, 'font-family':'monospace', 'font-weight':600, opacity:1}, g);
+  lbl.textContent = edge.label;
+  return {el:g, edge};
+});
+
+// Build node elements
+const nodeEls = {};
+NODES.forEach(node => {
+  const {x,y} = nodePos(node);
+  const layer = getLayer(node.layer);
+  const g = el('g',{transform:`translate(${x-NODE_W/2},${y-NODE_H/2})`,style:'cursor:pointer','data-id':node.id},svg);
+
+  const glow = el('rect',{x:-4,y:-4,width:NODE_W+8,height:NODE_H+8,rx:10,fill:layer.color,opacity:0,id:`glow-${node.id}`},g);
+  const card = el('rect',{width:NODE_W,height:NODE_H,rx:7,fill:C.panel,stroke:C.border,'stroke-width':1,id:`card-${node.id}`},g);
+  el('rect',{width:NODE_W,height:4,rx:4,fill:layer.color,opacity:0.6,id:`accent-${node.id}`},g);
+
+  const ico = el('text',{x:NODE_W/2,y:28,'text-anchor':'middle','font-size':18,'dominant-baseline':'middle'},g);
+  ico.textContent = node.icon;
+
+  const lbl = el('text',{x:NODE_W/2,y:47,'text-anchor':'middle','font-size':9.5,fill:'#CBD5E0','font-family':'Arial,sans-serif','font-weight':600},g);
+  lbl.textContent = node.label.length>14 ? node.label.slice(0,13)+'…' : node.label;
+
+  const tag = el('text',{x:NODE_W/2,y:60,'text-anchor':'middle','font-size':8,fill:layer.color,'font-family':'monospace'},g);
+  tag.textContent = node.tag;
+
+  g.addEventListener('click', () => selectNode(node.id));
+  nodeEls[node.id] = {g, glow, card, layer};
+});
+
+// ── Layer labels sidebar ───────────────────────────────────────────────────
+const sidebar = document.getElementById('layer-labels');
+LAYERS.forEach(layer => {
+  const slot = document.createElement('div');
+  slot.className = 'layer-label-slot';
+  slot.style.height = (LAYER_H + LAYER_PAD) + 'px';
+
+  // Inner wrapper sized to LAYER_H so text centres within the band, not the gap
+  const inner = document.createElement('div');
+  inner.className = 'layer-label-inner';
+  inner.style.height = LAYER_H + 'px';
+  inner.style.width = '64px';
+
+  const t = document.createElement('div');
+  t.className = 'layer-label-text';
+  t.style.color = layer.color;
+  t.textContent = layer.label;
+
+  // Scale down vertically so long labels fit within LAYER_H
+  // Estimate rendered height: 11px font, ~0.62 width ratio per char uppercase
+  const estimatedPx = layer.label.length * 11 * 0.64;
+  if (estimatedPx > LAYER_H) {
+    const scale = LAYER_H / estimatedPx;
+    // writing-mode:vertical-rl means the text runs along Y axis;
+    // to compress the Y extent we scale along what is visually "height" = scaleX in vertical mode
+    t.style.transform = `rotate(180deg) scaleX(${scale.toFixed(3)})`;
+  }
+
+  inner.appendChild(t);
+  slot.appendChild(inner);
+  sidebar.appendChild(slot);
+});
+
+// ── Stats ──────────────────────────────────────────────────────────────────
+document.getElementById('stat-nodes').textContent = NODES.length;
+document.getElementById('stat-flows').textContent = EDGES.length;
+document.getElementById('stat-aws').textContent   = NODES.filter(n=>['app','compliance','edge'].includes(n.layer)).length;
+document.getElementById('stat-saas').textContent  = NODES.filter(n=>n.layer==='saas').length;
+document.getElementById('stat-baa').textContent   = NODES.filter(n=>n.tag==='BAA Req.').length;
+document.getElementById('stat-pci').textContent   = NODES.filter(n=>n.tag==='PCI Scope').length;
+
+// ── Interaction ────────────────────────────────────────────────────────────
+function getConnected(nodeId) {
+  const ids = new Set([nodeId]);
+  EDGES.forEach(e=>{ if(e.from===nodeId||e.to===nodeId){ids.add(e.from);ids.add(e.to);} });
+  return ids;
+}
+
+function applyHighlight(highlightedIds) {
+  NODES.forEach(node => {
+    const {glow,card,layer} = nodeEls[node.id];
+    const active = selectedId === node.id;
+    const faded  = highlightedIds && !highlightedIds.has(node.id);
+    const g      = nodeEls[node.id].g;
+    g.setAttribute('opacity', faded ? 0.2 : 1);
+    glow.setAttribute('opacity', active ? 0.25 : 0);
+    card.setAttribute('fill', active ? layer.color : '#122035');
+    card.setAttribute('stroke', active ? layer.color : '#1E3A5F');
+    card.setAttribute('stroke-width', active ? 2 : 1);
+    document.getElementById(`accent-${node.id}`).setAttribute('opacity', active ? 1 : 0.6);
+  });
+  edgeEls.forEach(item => {
+    if (!item) return;
+    const {el:g, edge} = item;
+    const visible = !highlightedIds || (highlightedIds.has(edge.from) && highlightedIds.has(edge.to));
+    g.setAttribute('opacity', visible ? 0.75 : 0.05);
+  });
+}
+
+function selectNode(id) {
+  if (selectedId === id) {
+    selectedId = null;
+    applyHighlight(layerFilter ? new Set(NODES.filter(n=>n.layer===layerFilter).map(n=>n.id)) : null);
+    hideDetail();
+  } else {
+    selectedId = id;
+    const conn = getConnected(id);
+    applyHighlight(conn);
+    showDetail(id, conn);
+  }
+  document.getElementById('clear-btn').style.display = (selectedId||layerFilter) ? '' : 'none';
+}
+
+function showDetail(id, conn) {
+  const node = getNode(id);
+  const layer = getLayer(node.layer);
+  const panel = document.getElementById('detail-panel');
+  panel.style.borderColor = layer.color;
+  panel.style.boxShadow   = `0 0 24px ${layer.color}30`;
+  panel.classList.add('visible');
+  document.getElementById('dp-icon').textContent = node.icon;
+  document.getElementById('dp-name').textContent = node.label;
+  document.getElementById('dp-desc').textContent = node.detail;
+  const badges = document.getElementById('dp-badges');
+  badges.innerHTML = '';
+  [{text:node.tag,bg:layer.color+'30',color:layer.color,border:layer.color+'50'},
+   {text:layer.label,bg:'transparent',color:layer.color,border:layer.color+'30'}
+  ].forEach(b => {
+    const s = document.createElement('span');
+    s.className = 'dp-badge';
+    s.textContent = b.text;
+    s.style.cssText = `background:${b.bg};color:${b.color};border:1px solid ${b.border}`;
+    badges.appendChild(s);
+  });
+  const flows = document.getElementById('dp-flows');
+  flows.innerHTML = '';
+  EDGES.filter(e=>e.from===id||e.to===id).forEach(e => {
+    const otherId = e.from===id ? e.to : e.from;
+    const other = getNode(otherId);
+    const dir = e.from===id ? '→' : '←';
+    const chip = document.createElement('span');
+    chip.className = 'flow-chip';
+    chip.textContent = `${dir} ${other.label} (${e.label})`;
+    chip.style.cssText = `background:${e.color}20;color:${e.color};border-color:${e.color}40`;
+    chip.addEventListener('click', ()=>selectNode(otherId));
+    flows.appendChild(chip);
+  });
+}
+
+function hideDetail() {
+  document.getElementById('detail-panel').classList.remove('visible');
+}
+
+// Layer filter buttons
+document.querySelectorAll('.filter-btn').forEach(btn => {
+  const lyr = LAYERS.find(l=>l.id===btn.dataset.layer);
+  btn.addEventListener('click', () => {
+    const same = layerFilter === btn.dataset.layer;
+    document.querySelectorAll('.filter-btn').forEach(b=>b.classList.remove('active'));
+    if (same) {
+      layerFilter = null;
+    } else {
+      layerFilter = btn.dataset.layer;
+      btn.classList.add('active');
+      btn.style.background = lyr.color;
+    }
+    selectedId = null;
+    hideDetail();
+    applyHighlight(layerFilter ? new Set(NODES.filter(n=>n.layer===layerFilter).map(n=>n.id)) : null);
+    document.getElementById('clear-btn').style.display = (selectedId||layerFilter) ? '' : 'none';
+  });
+});
+
+document.getElementById('clear-btn').addEventListener('click', () => {
+  selectedId = null; layerFilter = null;
+  document.querySelectorAll('.filter-btn').forEach(b=>{b.classList.remove('active');b.style.background='transparent';});
+  applyHighlight(null); hideDetail();
+  document.getElementById('clear-btn').style.display = 'none';
+});
+document.getElementById('dp-close').addEventListener('click', () => {
+  selectedId = null;
+  applyHighlight(layerFilter ? new Set(NODES.filter(n=>n.layer===layerFilter).map(n=>n.id)) : null);
+  hideDetail();
+  document.getElementById('clear-btn').style.display = layerFilter ? '' : 'none';
+});
+
+// Keyboard shortcut: Escape to clear
+document.addEventListener('keydown', e => {
+  if (e.key==='Escape') document.getElementById('clear-btn').click();
+});
+</script>
+</body>
+</html>
